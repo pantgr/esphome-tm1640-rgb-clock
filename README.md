@@ -107,5 +107,30 @@ From lambdas:
 A FreeRTOS task on core 0 rewrites the 16 RAM bytes in a loop; the display command goes only when the
 brightness changes (sent with every frame, the display flickers).
 
+## Community builds
+
+### ESP32-C3 Supermini, 3.3 V board mod
+By [J0k3r2k1](https://github.com/J0k3r2k1), shared in
+[issue #1](https://github.com/pantgr/esphome-tm1640-rgb-clock/issues/1). Config:
+[`examples/esp32c3-basic.yaml`](examples/esp32c3-basic.yaml).
+
+- **ESP32-C3 Supermini**, esp-idf, wired into the U3 footprint: CLK `GPIO9`, DIO `GPIO8`, `half_bit_us: 1`.
+- **Board mod instead of a level shifter**: the 5 V trace at U3 is cut (red box) and the ESP's 3.3 V is soldered to
+  the pad in the blue box, so the board's side of U3 runs on 3.3 V. The ESP's pins then go straight into U3, the
+  photoresistor divider (U3 pin 4) is safe for the ESP's ADC, and buzzer and buttons get a 3.3 V rail.
+  **Without this mod keep the level shifter** (see Hardware): on the stock board DIN/SCLK are pulled up to ~5 V.
+- GPIO8 and GPIO9 are the C3's strapping pins (ESPHome warns about them): the board's 10k pull-ups hold them high,
+  which is the normal boot state, so the clock boots as usual.
+- The config: 7 steady colours with `set_digit_rgb()`, 12 h / 24 h with the PM mark, seconds on the small display,
+  "--:--" until the time is synced, a 5 s lamp test button, brightness and colour restored after a reboot; time
+  from Home Assistant.
+- A LiPo on the kit's JST connector and charger works, but the ESP draws too much for it to last.
+
+<img width="520" alt="The board mod: cut 5 V trace (red), 3.3 V soldered (blue)" src="docs/esp32c3-supermini/board-mod.jpg" />
+<img width="520" alt="ESP32-C3 Supermini wired into the U3 footprint, photoresistor top left" src="docs/esp32c3-supermini/board-wiring.png" />
+<img width="520" alt="The board running, seen from the back" src="docs/esp32c3-supermini/board-running.png" />
+<img width="520" alt="12-hour mode with the PM mark and the seconds" src="docs/esp32c3-supermini/clock-12h.png" />
+<img width="520" alt="The finished clock" src="docs/esp32c3-supermini/clock-colours.jpg" />
+
 ## License
 GPL-3.0.

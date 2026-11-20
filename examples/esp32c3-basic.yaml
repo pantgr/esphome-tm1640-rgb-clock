@@ -1,0 +1,253 @@
+# ==============================================================================
+# ESPHome Configuration for CAI-274 RGB LED Clock Kit (ESP32-C3 + TM1640B)
+# Community build by J0k3r2k1 (https://github.com/J0k3r2k1), shared in issue #1:
+# https://github.com/pantgr/esphome-tm1640-rgb-clock/issues/1
+# Board: ESP32-C3 Supermini, CLK GPIO9, DIO GPIO8, wired straight into U3 after
+# the 3.3 V board mod described in the README ("ESP32-C3 Supermini").
+# Features:
+#   - Flicker-free 7 solid RGB colors (using set_digit_rgb)
+#   - 12h / 24h time format toggle (with PM indicator)
+#   - Seconds display on the secondary mini 7-segment display
+#   - 5-second full LED lamp test button
+#   - Persistent brightness and color state across reboots
+# ==============================================================================
+
+substitutions:
+  name: esp32-lcd-clock-3
+  friendly_name: "ESP32 LCD Clock 3"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # Restore saved brightness and color settings on boot
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          // 1. Restore saved hardware brightness (0..7)
+          if (id(display_brightness).has_state()) {
+            id(tm).brightness((uint8_t) id(display_brightness).state);
+          }
+
+          // 2. Restore saved solid color channels (0 or 255)
+          if (id(display_color).has_state()) {
+            std::string c = id(display_color).current_option();
+            id(color_r) = (c == "Red" || c == "Yellow" || c == "Magenta" || c == "White") ? 255 : 0;
+            id(color_g) = (c == "Green" || c == "Yellow" || c == "Cyan" || c == "White") ? 255 : 0;
+            id(color_b) = (c == "Blue" || c == "Cyan" || c == "Magenta" || c == "White") ? 255 : 0;
+          }
+
+esp32:
+  variant: esp32c3
+  framework:
+    type: esp-idf
+    advanced:
+      # Saves IRAM on the ESP32-C3
+      flash_chip: generic
+
+# External driver component for the TM1640B RGB matrix
+external_components:
+  - source: github://pantgr/esphome-tm1640-rgb-clock
+    components: [ tm1640rgb ]
+
+logger:
+  level: DEBUG
+
+api:
+  reboot_timeout: 0s # keep running when Home Assistant is down
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+
+captive_portal:
+
+# ==============================================================================
+# Hardware Display Driver
+# ==============================================================================
+tm1640rgb:
+  id: tm
+  clk_pin: GPIO9
+  dio_pin: GPIO8
+  # 1 us half-bit timing (~500 kHz, well within the 1 MHz TM1640B limit)
+  half_bit_us: 1
+
+# ==============================================================================
+# Internal State Variables
+# ==============================================================================
+globals:
+  # Active RGB channels for solid colors (0 or 255 only to prevent PWM dithering flicker)
+  - id: color_r
+    type: uint8_t
+    initial_value: '255'
+  - id: color_g
+    type: uint8_t
+    initial_value: '255'
+  - id: color_b
+    type: uint8_t
+    initial_value: '255'
+  # Blinking colon state (toggles every second)
+  - id: colon_state
+    type: bool
+    initial_value: 'false'
+  # Pauses regular clock rendering during the 5-second LED lamp test
+  - id: lamp_test_active
+    type: bool
+    initial_value: 'false'
+
+# ==============================================================================
+# Home Assistant Controls
+# ==============================================================================
+number:
+  # Hardware pulse-width brightness (0 = 1/16 duty cycle .. 7 = 14/16 duty cycle)
+  - platform: template
+    name: "Display Brightness"
+    id: display_brightness
+    icon: "mdi:brightness-6"
+    min_value: 0
+    max_value: 7
+    step: 1
+    initial_value: 4
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: |-
+          id(tm).brightness((uint8_t) x);
+
+select:
+  # Flicker-free solid colors supported natively by the RGB grid wiring
+  - platform: template
+    name: "Display Color"
+    id: display_color
+    icon: "mdi:palette"
+    options:
+      - "White"
+      - "Red"
+      - "Green"
+      - "Blue"
+      - "Yellow"
+      - "Cyan"
+      - "Magenta"
+    initial_option: "White"
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: |-
+          std::string c = x;
+          id(color_r) = (c == "Red" || c == "Yellow" || c == "Magenta" || c == "White") ? 255 : 0;
+          id(color_g) = (c == "Green" || c == "Yellow" || c == "Cyan" || c == "White") ? 255 : 0;
+          id(color_b) = (c == "Blue" || c == "Cyan" || c == "Magenta" || c == "White") ? 255 : 0;
+
+switch:
+  # Toggle between 24-hour and 12-hour format (including PM indicator LED)
+  - platform: template
+    id: twelve_hour_mode
+    name: "12-Hour Mode"
+    icon: "mdi:clock-time-twelve-outline"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+button:
+  # Lights up all big segments, status dots, and mini display LEDs for 5 seconds
+  - platform: template
+    name: "LED Lamp Test"
+    icon: "mdi:led-on"
+    on_press:
+      - lambda: |-
+          id(lamp_test_active) = true;
+          for (uint8_t d = 0; d < 4; d++) {
+            id(tm).set_digit_rgb(d, 0xFF, 0xFF, 0xFF);
+          }
+          id(tm).set_small(0, 0x7F);
+          id(tm).set_small(1, 0x7F);
+          id(tm).set_small(2, 0x7F);
+      - delay: 5s
+      - lambda: |-
+          id(lamp_test_active) = false;
+
+# ==============================================================================
+# Time Synchronization & Per-Second Display Rendering
+# ==============================================================================
+time:
+  - platform: homeassistant
+    id: ha_time
+    # Change to your local IANA timezone (e.g., America/New_York, Europe/London)
+    timezone: Europe/Berlin
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          // Skip clock update while the LED lamp test is running
+          if (id(lamp_test_active)) return;
+
+          // 7-segment bitmasks for digits 0..9 (bits 0..6 = segments a..g)
+          const uint8_t DIGITS[] = {
+            0x3F, 0x06, 0x5B, 0x4F, 0x66,
+            0x6D, 0x7D, 0x07, 0x7F, 0x6F
+          };
+
+          id(colon_state) = !id(colon_state);
+          auto now = id(ha_time).now();
+
+          uint8_t d0, d1, d2, d3;
+          uint8_t s0, s1;
+
+          if (now.is_valid()) {
+            int h = now.hour;
+            int m = now.minute;
+            int s = now.second;
+
+            // Handle 12-hour conversion and PM indicator
+            bool is_12h = id(twelve_hour_mode).state;
+            bool is_pm = false;
+            if (is_12h) {
+              is_pm = (h >= 12);
+              h = h % 12;
+              if (h == 0) h = 12;
+            }
+
+            // Calculate digit bitmasks (suppress leading zero in 12-hour mode)
+            d0 = (is_12h && h < 10) ? 0x00 : DIGITS[h / 10];
+            d1 = DIGITS[h % 10];
+            d2 = DIGITS[m / 10];
+            d3 = DIGITS[m % 10];
+
+            // PM indicator LED: Digit 2 bit 7 (0x80)
+            if (is_12h && is_pm) {
+              d2 |= 0x80;
+            }
+
+            s0 = DIGITS[s / 10];
+            s1 = DIGITS[s % 10];
+          } else {
+            // Show "--:--" on main digits and "--" on mini display until time sync succeeds
+            d0 = d1 = d2 = d3 = 0x40;
+            s0 = s1 = 0x40;
+          }
+
+          // Blinking colon: Digit 0 bit 7 (0x80) = upper dot, Digit 1 bit 7 (0x80) = lower dot
+          if (id(colon_state)) {
+            d0 |= 0x80;
+            d1 |= 0x80;
+          }
+
+          // Render the 4 main digits using steady RGB channel masks
+          uint8_t r = id(color_r);
+          uint8_t g = id(color_g);
+          uint8_t b = id(color_b);
+
+          id(tm).set_digit_rgb(0, r ? d0 : 0, g ? d0 : 0, b ? d0 : 0);
+          id(tm).set_digit_rgb(1, r ? d1 : 0, g ? d1 : 0, b ? d1 : 0);
+          id(tm).set_digit_rgb(2, r ? d2 : 0, g ? d2 : 0, b ? d2 : 0);
+          id(tm).set_digit_rgb(3, r ? d3 : 0, g ? d3 : 0, b ? d3 : 0);
+
+          // Render seconds (or "--" before sync) on the secondary mini display
+          id(tm).set_small(0, 0x00);
+          id(tm).set_small(1, s0);
+          id(tm).set_small(2, s1);
